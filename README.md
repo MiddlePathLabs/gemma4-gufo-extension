@@ -22,6 +22,9 @@ with the GGUF file name when a model does not load.
   `reasoning_tokens` and reasoning budgets), native tool calls (buffered and
   streamed), image input, batched sessions, and RAM and disk prompt caching.
 - `gufo prompt` and `gufo bench` through the extension's drivers.
+- Runtime writer projection (`--projection-vector`, opt-in per request;
+  needs the Gufo fork's projection API): see
+  [docs/runtime-projection.md](docs/runtime-projection.md).
 - Provider options: `--image-tokens`, `--draft-calibration`, `--draft-trace` and
   `--prefill-weights`. MTP drafts up to 15 tokens with the calibrated policy;
   Gufo ignores `--draft-tokens`, `--min-draft-tokens` and `--draft-policy`

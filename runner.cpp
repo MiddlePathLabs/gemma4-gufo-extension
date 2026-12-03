@@ -32,6 +32,7 @@
 #include "text_contract.hpp"
 #include "vision/encoder.hpp"
 #include "vision/prompt.hpp"
+#include "writer_projection.hpp"
 
 namespace gufo::models::gemma4 {
 namespace {
@@ -67,7 +68,7 @@ bool IsSha256Hex(std::string_view value) {
 std::vector<std::uint8_t> CompatibilityIdentity(
     std::string_view artifact_fingerprint, std::string_view mtp_fingerprint,
     bool has_mtp, std::uint32_t max_context, std::uint32_t draft_tokens,
-    std::uint32_t ring) {
+    std::uint32_t ring, std::string_view projection_identity) {
   if (!IsSha256Hex(artifact_fingerprint) ||
       (has_mtp && !IsSha256Hex(mtp_fingerprint))) {
     throw std::invalid_argument(
@@ -90,6 +91,10 @@ std::vector<std::uint8_t> CompatibilityIdentity(
            << "context_tokens=" << max_context << '\n'
            << "position_policy=absolute-v1\n"
            << "adapters=none\n";
+  // Checkpoints carry the projection state of the requests that wrote them.
+  if (!projection_identity.empty()) {
+    identity << "projection=" << projection_identity << '\n';
+  }
   if (has_mtp) {
     identity << "draft_backend=gemma4-assistant-mtp-v1\n"
              << "draft_artifact_id=" << core::kGgufIdentityScheme << ':'
@@ -107,6 +112,21 @@ public:
       : session_(&session), adapter_(&adapter), slot_(&slot) {}
   void Invalidate() noexcept override { (void)adapter_->Invalidate(*slot_); }
   void SetCancellationCheck(const CancellationCheck&) override {}
+  /// The host's per-request opt-in, before restore, prefill or generation.
+  /// Rows the session holds from the other state cannot serve this request:
+  /// Session::Sync would reuse their common prefix, so they are dropped.
+  void SetProjectionEnabled(bool enabled) override {
+    const float lambda = enabled ? 1.0F : 0.0F;
+    if (session_->projection() == lambda) {
+      return;
+    }
+    if ((session_->Position() != 0 || session_->IsValid()) &&
+        !adapter_->Invalidate(*slot_)) {
+      throw std::runtime_error(
+          "Gemma 4 cannot change the projection of a pending session");
+    }
+    session_->SetProjection(lambda);
+  }
   [[nodiscard]] ext::TextRunnerMeasuredResources MeasuredResources()
       const noexcept override {
     return {.per_request_state_bytes = session_->AllocatedBytes(),
@@ -176,7 +196,8 @@ public:
   Runner(std::shared_ptr<Model> model, std::uint32_t max_context,
          std::uint32_t ring, const std::string& artifact_fingerprint,
          const std::string& mtp_fingerprint,
-         std::shared_ptr<vision::Encoder> vision, std::uint32_t image_tokens)
+         std::shared_ptr<vision::Encoder> vision, std::uint32_t image_tokens,
+         const std::string& projection_identity)
       : model_(std::move(model)),
         vision_(std::move(vision)),
         image_tokens_(image_tokens),
@@ -184,7 +205,7 @@ public:
     if (!artifact_fingerprint.empty()) {
       component_identity_ = CompatibilityIdentity(
           artifact_fingerprint, mtp_fingerprint, model_->HasMtp(), max_context_,
-          model_->DraftTokens(), ring);
+          model_->DraftTokens(), ring, projection_identity);
     } else {
       // Without artifact fingerprints checkpoints stay in this process.
       std::ostringstream identity;
@@ -193,6 +214,9 @@ public:
                << "context_tokens=" << max_context_ << '\n'
                << "mtp=" << model_->HasMtp() << '\n'
                << "draft_max_tokens=" << model_->DraftTokens() << '\n';
+      if (!projection_identity.empty()) {
+        identity << "projection=" << projection_identity << '\n';
+      }
       const auto canonical = identity.str();
       component_identity_.assign(canonical.begin(), canonical.end());
     }
@@ -274,6 +298,7 @@ public:
                 .batched_multi_token_decode_max_width = 8,
                 .prefix_reuse = true,
                 .in_pass_checkpoint = true,
+                .runtime_projection = model_->has_writer_projection(),
             },
         .sampling_defaults = SamplingDefaults(),
         // Beside decoders, prompts keep the 512-token passes the host gave
@@ -386,6 +411,14 @@ public:
     };
     ext::TextPreparedPrompt prepared;
     prepared.tokens = tokenize(0);
+    // While a projection is loaded the request's projection state leads the
+    // cache identity: state prefilled steered never serves an unsteered
+    // request, or the reverse.
+    if (model_->has_writer_projection()) {
+      auto context = std::make_shared<ImageContext>();
+      context->cache_identity.assign(1, ProjectionState(request));
+      prepared.context = std::move(context);
+    }
     // The stable prefix is shared by the next turn; the text after it starts
     // with a special token, so it tokenizes apart.
     if (rendered->stable_prefix_offset < rendered->text.size()) {
@@ -721,6 +754,9 @@ private:
   static ChatOptions Options(const ext::ChatRequest& request) {
     return ResolveChatOptions(request.reasoning);
   }
+  static std::uint8_t ProjectionState(const ext::ChatRequest& request) {
+    return request.projection.value_or(false) ? 1 : 0;
+  }
 
   // Images extend the cache identity at their first token; a prefix ending
   // at or before an image holds only the earlier images.
@@ -734,11 +770,21 @@ private:
         model_->tokenizer(), request.messages, Tools(request), Options(request),
         vision_->identity(), max_context_, image_tokens_));
     auto context = std::make_shared<ImageContext>();
-    context->cache_identity = prompt->cache_identity;
+    // The projection state leads every identity, each image-prefix boundary
+    // included (see PreparePrompt).
+    std::vector<std::uint8_t> lead;
+    if (model_->has_writer_projection()) {
+      lead.push_back(ProjectionState(request));
+    }
+    context->cache_identity = lead;
+    context->cache_identity.insert(context->cache_identity.end(),
+                                   prompt->cache_identity.begin(),
+                                   prompt->cache_identity.end());
     for (const auto& image : prompt->images) {
       const auto identity = prompt->IdentityForPrefix(image.span.offset);
-      context->cache_prefixes.push_back(
-          {image.span.offset, {identity.begin(), identity.end()}});
+      std::vector<std::uint8_t> prefix = lead;
+      prefix.insert(prefix.end(), identity.begin(), identity.end());
+      context->cache_prefixes.push_back({image.span.offset, std::move(prefix)});
     }
     context->prompt = prompt;
     return {{prompt->tokens.begin(), prompt->tokens.end()},
@@ -1007,6 +1053,43 @@ std::shared_ptr<ext::TextModelRunner> CreateGemma4TextRunner(
     SetError(error, "Gemma 4 MTP requires a model loaded with its drafter");
     return nullptr;
   }
+  std::string projection_identity;
+  if (!options.projection_vector_path.empty()) {
+    WriterProjection projection;
+    std::string why;
+    std::string warning;
+    if (!LoadWriterProjection(options.projection_vector_path,
+                              model->config().num_layers,
+                              model->config().hidden_size, &projection, &why,
+                              &warning) ||
+        !SelectWriterProjectionLayers(options.projection_layers, &projection,
+                                      &why)) {
+      SetError(error, "Gemma 4 projection: " + why);
+      return nullptr;
+    }
+    if (!warning.empty()) {
+      server::Logger::Warn("gemma4", "projection: " + warning);
+    }
+    try {
+      model->SetWriterProjection(projection);
+    } catch (const std::exception& e) {
+      SetError(error, std::string("Gemma 4 projection: ") + e.what());
+      return nullptr;
+    }
+    projection_identity =
+        "writer-v1;layers=" + std::to_string(projection.first_layer) + "-" +
+        std::to_string(projection.last_layer) +
+        ";sha256=" + WriterProjectionFingerprint(projection);
+    server::Logger::Info(
+        "gemma4", "event=projection_loaded writers=" +
+                      std::to_string(SteeredWriters(projection)) +
+                      " layers=" + std::to_string(projection.first_layer) +
+                      "-" + std::to_string(projection.last_layer) +
+                      " default=off_unless_requested");
+  } else if (!options.projection_layers.empty()) {
+    SetError(error, "Gemma 4 --projection-layers requires --projection-vector");
+    return nullptr;
+  }
   std::string artifact = options.disk_cache.model_artifact_fingerprint;
   std::string draft = options.disk_cache.draft_model_artifact_fingerprint;
   if (!options.disk_cache.directory.empty()) {
@@ -1035,7 +1118,7 @@ std::shared_ptr<ext::TextModelRunner> CreateGemma4TextRunner(
     const auto ring = static_cast<std::uint32_t>(model->SessionRingSlots());
     return std::make_shared<Runner>(std::move(model), max_context, ring,
                                     artifact, draft, std::move(vision),
-                                    image_tokens);
+                                    image_tokens, projection_identity);
   } catch (const std::exception& e) {
     SetError(error, e.what());
     return nullptr;

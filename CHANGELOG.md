@@ -5,6 +5,15 @@ Notable user-facing changes are recorded here. Versions follow `version` in
 
 ## Unreleased
 
+### Features
+
+* **projection:** `--projection-vector`, `--projection-layers` and
+  `--projection-default-on` serve a runtime projection of each layer's
+  attention and dense MLP writers that requests opt into with
+  `"projection": true`, and `tools/abliteration_to_projection.py` builds one
+  from an abliterated checkpoint. Needs the Gufo fork's runtime-projection
+  API; see [docs/runtime-projection.md](docs/runtime-projection.md).
+
 ## 0.3.0 (2026-12-10)
 
 Built on Gufo v0.41.0 (`06aea4c2`); needs extension API 0.3.68 or later.

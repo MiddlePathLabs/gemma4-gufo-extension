@@ -16,6 +16,8 @@
 #include "hip/candidates.hpp"
 #include "hip/device_model.hpp"
 #include "hip/kernels.hpp"
+#include "hip/project_rows.hpp"
+#include "writer_projection.hpp"
 
 namespace gufo::models::gemma4 {
 struct MtpCandidateLogits;
@@ -75,6 +77,10 @@ struct KvCache {
   std::uint32_t written_to{UINT32_MAX};
   /// Called before every row Forward and MoveKey write (component cache).
   ContinuationHooks* hooks{nullptr};
+  /// Strength of the executor's writer projection on this session's forward
+  /// rows (Executor::SetWriterProjection); zero runs the unmodified
+  /// arithmetic. MTP drafts are not projected.
+  float projection{0.0F};
 };
 
 /// Image soft-token rows of one forward: rows [row, row + count) take
@@ -205,6 +211,12 @@ public:
   using TapSink = std::function<void(std::uint32_t layer, const float* rows,
                                      std::uint32_t count, hipStream_t stream)>;
   void SetTapSink(TapSink sink) { tap_sink_ = std::move(sink); }
+  /// Uploads the residual-writer projection every session may opt into with
+  /// KvCache::projection. Call before any forward; replaces a previous one.
+  void SetWriterProjection(const WriterProjection& projection);
+  [[nodiscard]] bool has_writer_projection() const noexcept {
+    return projection_dirs_ != nullptr;
+  }
   /// Told before every call that writes a session's rows or frontier state
   /// (component cache); null otherwise.
   void SetFences(ContinuationFences* fences) noexcept { fences_ = fences; }
@@ -305,6 +317,18 @@ private:
   hipEvent_t expert_join_{nullptr};
   hipblasHandle_t blas_{nullptr};  ///< Prefill router logits
   void* scratch_{nullptr};
+  /// Writer projection (SetWriterProjection): `[writer][layer]` unit
+  /// directions of kMaxWriterRank rows on the device and their scales; null
+  /// when none is loaded.
+  float* projection_dirs_{nullptr};
+  std::vector<ProjectScales> projection_scales_;
+  /// Per-row strengths of a forward whose segments differ (max_rows_).
+  float* row_lambda_{nullptr};
+  std::vector<float> row_lambda_host_;
+  /// Applies the writer projection to the n rows of `y` written by writer
+  /// `w` of layer `layer` (no-op when unsteered).
+  void ProjectWriter(Writer w, std::uint32_t layer, float* y, std::uint32_t n,
+                     float lambda, const float* row_lambda);
   std::int32_t* tokens_{nullptr};
   std::uint32_t* logit_index_{nullptr};
   /// Per-row sliding-attention key ends of a forward with images.

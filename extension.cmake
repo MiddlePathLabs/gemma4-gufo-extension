@@ -21,6 +21,7 @@ gufo_extension_target(
     vision/resize.cpp
     vision/weights.cpp
     weights.cpp
+    writer_projection.cpp
   LINK_LIBRARIES
     gufo_ext_runtime
     gufo_ext_core
@@ -82,6 +83,7 @@ if(TARGET gufo_gemma4_hip)
       hip/gemv.hip.cpp
       hip/moe.hip.cpp
       hip/wmma_gemv.hip.cpp
+      hip/project_rows.hip.cpp
     OPTIONS ${_gemma4_hip_options} -fno-fast-math -ffp-contract=off
   )
   # The GGML-format units keep their upstream options: the configuration's
@@ -208,7 +210,8 @@ _gemma4_test(text_contract "cpu;tools;reasoning;vision"
 _gemma4_test(artifact "cpu;tokenization;chat_template;external-model"
   SOURCES tests/artifact_test.cpp LINK_LIBRARIES gufo_gemma4)
 
-foreach(name IN ITEMS attention_ops kernel_ops moe_ops projection_ops)
+foreach(name IN ITEMS attention_ops kernel_ops moe_ops projection_ops
+    writer_projection)
   _gemma4_test(${name} "hip;gpu;gfx1151"
     SOURCES tests/${name}_test.cpp
     LINK_LIBRARIES gufo_gemma4_hip gufo_gemma4 gufo_ext_hip)

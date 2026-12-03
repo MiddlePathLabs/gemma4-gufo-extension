@@ -23,6 +23,7 @@
 #include "prefill_weights.hpp"
 #include "prompt_lookup.hpp"
 #include "tokenizer.hpp"
+#include "writer_projection.hpp"
 
 namespace gufo::core {
 class GgufReader;
@@ -209,6 +210,12 @@ public:
   using LayerTapSink = std::function<void(
       std::uint32_t layer, const float* rows, std::uint32_t count)>;
   void SetTapSink(LayerTapSink sink);
+  /// Loads the residual-writer projection every session may opt into with
+  /// Session::SetProjection. Call before any session runs.
+  void SetWriterProjection(const WriterProjection& projection);
+  [[nodiscard]] bool has_writer_projection() const noexcept {
+    return writer_projection_;
+  }
   [[nodiscard]] std::uint32_t DraftTokens() const noexcept {
     return options_.draft_tokens;
   }
@@ -236,6 +243,7 @@ private:
   std::unique_ptr<CycleTrace> trace_;
   std::uint64_t forwards_{0};
   std::shared_ptr<SnapshotMemory> snapshot_memory_;
+  bool writer_projection_{false};
 
   friend class Session;
   friend class ContinuationAdapter;
@@ -255,6 +263,12 @@ public:
   /// Starts a request on the current context (Sync does this too): prompt
   /// lookup forgets the previous request's copy and skips its first step.
   void BeginRequest();
+  /// Strength of the model's writer projection for this session's next
+  /// forwards (Model::SetWriterProjection); zero runs the unmodified
+  /// arithmetic. Set before a request's prefill: rows already in the cache
+  /// keep the state they were computed with.
+  void SetProjection(float lambda);
+  [[nodiscard]] float projection() const noexcept;
   /// Sync with images: `images` (ordered, each followed by a text token)
   /// take their rows from `embed`. Reuse stops at the first image whose
   /// identity or placement changed, and an image is always evaluated whole.

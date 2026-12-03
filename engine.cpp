@@ -191,6 +191,12 @@ struct SnapshotMemory : std::enable_shared_from_this<SnapshotMemory> {
 
 Model::Model() = default;
 
+void Model::SetWriterProjection(const WriterProjection& projection) {
+  std::lock_guard lock(mutex_);
+  executor_->SetWriterProjection(projection);
+  writer_projection_ = true;
+}
+
 void Model::SetTapSink(LayerTapSink sink) {
   std::lock_guard lock(mutex_);
   if (!sink) {
@@ -565,6 +571,15 @@ bool Session::Extend(std::size_t begin, std::string* error_msg,
 bool Session::Sync(std::span<const TokenId> prompt, std::string* error_msg) {
   return Sync(prompt, {}, {}, error_msg);
 }
+
+void Session::SetProjection(float lambda) {
+  if (lambda != 0.0F && !model_->has_writer_projection()) {
+    throw std::logic_error("Gemma 4 session projection without a vector");
+  }
+  cache_->projection = lambda;
+}
+
+float Session::projection() const noexcept { return cache_->projection; }
 
 void Session::BeginRequest() {
   lookup_.BeginRequest();

@@ -58,6 +58,27 @@
       "commands": ["serve", "prompt", "chat"],
       "providers": ["gemma4"],
       "help": "Soft tokens per image: 70, 140, 280, 560 or 1120 (default: 280)"
+    },
+    {
+      "name": "--projection-vector",
+      "type": "path",
+      "commands": ["serve"],
+      "providers": ["gemma4"],
+      "help": "Optional residual-writer projection GGUF (projection.attn.N, projection.ffn.N); off unless a request sets \"projection\": true"
+    },
+    {
+      "name": "--projection-layers",
+      "type": "string",
+      "commands": ["serve"],
+      "providers": ["gemma4"],
+      "help": "Steered layer range for --projection-vector, LO-HI (default: every layer the file carries)"
+    },
+    {
+      "name": "--projection-default-on",
+      "type": "boolean",
+      "commands": ["serve"],
+      "providers": ["gemma4"],
+      "help": "Requests without a projection field steer; an explicit \"projection\": false still opts out (requires --projection-vector)"
     }
   ],
   "targets": {
@@ -79,6 +100,7 @@
     "gemma4_kernel_ops_test":         {"requires": ["hip", "testing"], "role": "test"},
     "gemma4_moe_ops_test":            {"requires": ["hip", "testing"], "role": "test"},
     "gemma4_projection_ops_test":     {"requires": ["hip", "testing"], "role": "test"},
+    "gemma4_writer_projection_test":  {"requires": ["hip", "testing"], "role": "test"},
     "gemma4_target_test":             {"requires": ["hip", "testing"], "role": "test"},
     "gemma4_continuation_test":       {"requires": ["hip", "testing"], "role": "test"},
     "gemma4_vision_encoder_test":     {"requires": ["hip", "testing"], "role": "test"},

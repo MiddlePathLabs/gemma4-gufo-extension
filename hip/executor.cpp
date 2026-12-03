@@ -385,6 +385,12 @@ Executor::~Executor() {
   if (scratch_ != nullptr) {
     hip::LogCleanupError(hipFree(scratch_));
   }
+  if (projection_dirs_ != nullptr) {
+    hip::LogCleanupError(hipFree(projection_dirs_));
+  }
+  if (row_lambda_ != nullptr) {
+    hip::LogCleanupError(hipFree(row_lambda_));
+  }
   if (blas_ != nullptr) {
     (void)hipblasDestroy(blas_);
   }
@@ -739,6 +745,57 @@ void Executor::DeriveKeys(AttentionArgs& att, std::uint32_t layer) const {
   }
 }
 
+void Executor::SetWriterProjection(const WriterProjection& projection) {
+  const Config& c = model_.config();
+  if (projection.num_layers != c.num_layers ||
+      projection.hidden != c.hidden_size) {
+    throw std::invalid_argument(
+        "gemma4 writer projection does not match the model's layers");
+  }
+  const std::size_t writers = std::size_t{kWriterCount} * c.num_layers;
+  const std::size_t bytes =
+      writers * kMaxWriterRank * c.hidden_size * sizeof(float);
+  if (projection_dirs_ == nullptr) {
+    HIP_CHECK(hip::AllocateDevice(reinterpret_cast<void**>(&projection_dirs_),
+                                  bytes));
+  }
+  if (row_lambda_ == nullptr) {
+    HIP_CHECK(hip::AllocateDevice(reinterpret_cast<void**>(&row_lambda_),
+                                  std::size_t{max_rows_} * sizeof(float)));
+  }
+  HIP_CHECK(hipMemcpy(projection_dirs_, projection.directions.data(), bytes,
+                      hipMemcpyHostToDevice));
+  projection_scales_.assign(writers, ProjectScales{});
+  for (std::uint32_t w = 0; w < kWriterCount; ++w) {
+    for (std::uint32_t l = 0; l < c.num_layers; ++l) {
+      const auto writer = static_cast<Writer>(w);
+      ProjectScales& scales = projection_scales_[projection.Index(writer, l)];
+      scales.rank = static_cast<int>(projection.Rank(writer, l));
+      const float* s = projection.Scales(writer, l);
+      for (int k = 0; k < scales.rank; ++k) {
+        scales.s[k] = s[k];
+      }
+    }
+  }
+  row_lambda_host_.reserve(max_rows_);
+}
+
+void Executor::ProjectWriter(Writer w, std::uint32_t layer, float* y,
+                             std::uint32_t n, float lambda,
+                             const float* row_lambda) {
+  const Config& c = model_.config();
+  const std::size_t index =
+      static_cast<std::size_t>(w) * c.num_layers + layer;
+  const ProjectScales& scales = projection_scales_[index];
+  if (scales.rank == 0) {
+    return;
+  }
+  ProjectWriterRows(stream_, y, static_cast<int>(n),
+                    static_cast<int>(c.hidden_size),
+                    projection_dirs_ + index * kMaxWriterRank * c.hidden_size,
+                    scales, lambda, row_lambda);
+}
+
 void Executor::Forward(KvCache& cache, std::span<const std::int32_t> tokens,
                        std::uint32_t first_position,
                        std::span<const std::uint32_t> logit_rows,
@@ -797,6 +854,29 @@ void Executor::Forward(std::span<const Segment> segments,
   const std::uint32_t d = c.hidden_size;
   const float eps = c.rms_eps;
   const auto& layers = model_.layers();
+  // Writer projection strengths: one scalar when every segment shares it,
+  // else one per row. Unsteered forwards launch nothing extra.
+  float lambda = 0.0F;
+  const float* row_lambda = nullptr;
+  if (has_writer_projection()) {
+    lambda = segments.front().cache->projection;
+    const bool uniform =
+        std::all_of(segments.begin(), segments.end(), [&](const Segment& s) {
+          return s.cache->projection == lambda;
+        });
+    if (!uniform) {
+      row_lambda_host_.clear();
+      for (const Segment& s : segments) {
+        row_lambda_host_.insert(row_lambda_host_.end(), s.rows,
+                                s.cache->projection);
+      }
+      HIP_CHECK(hipMemcpyAsync(row_lambda_, row_lambda_host_.data(),
+                               n * sizeof(float), hipMemcpyHostToDevice,
+                               stream_));
+      row_lambda = row_lambda_;
+    }
+  }
+  const bool steered = lambda != 0.0F || row_lambda != nullptr;
   HIP_CHECK(hipMemcpyAsync(tokens_, tokens.data(), n * sizeof(std::int32_t),
                            hipMemcpyHostToDevice, stream_));
   ggml::LaunchBatchedEmbeddingLookup(
@@ -992,6 +1072,9 @@ void Executor::Forward(std::span<const Segment> segments,
     Project(L.attn_output, attn_,
             half ? x_half_ : Quantize(attn_, n, c.QDim(l)), n, o_,
             attn_pack.hi != nullptr);
+    if (steered) {
+      ProjectWriter(Writer::kAttention, l, o_, n, lambda, row_lambda);
+    }
     // Expert layers also normalize the attention residual for the experts.
     const bool moe = !L.gate_up_exps.empty();
     const bool dense_half_only = !L.ffn_gate_up.empty()
@@ -1079,6 +1162,9 @@ void Executor::Forward(std::span<const Segment> segments,
       }
     }
     Project(L.ffn_down, down_in, gq, n, o_, down_pack.hi != nullptr);
+    if (steered) {
+      ProjectWriter(Writer::kFfn, l, o_, n, lambda, row_lambda);
+    }
     const bool last = l + 1 == c.num_layers;
     // At decode widths the layer's last norm packs the next layer's input for
     // its WMMA Q/K/V projections (the vocabulary head after the last layer
